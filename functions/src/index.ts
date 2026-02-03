@@ -2,6 +2,9 @@ import { onRequest } from 'firebase-functions/v2/https';
 import * as logger from 'firebase-functions/logger';
 import { generateReport } from './audits';
 import { getReport } from './audits';
+import { getReportPdf } from './pdf';
+
+export { getReportPdf };
 
 export const generate = onRequest({ cors: true, timeoutSeconds: 60, region: 'us-central1' }, async (req, res) => {
   try {

@@ -1,7 +1,8 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 export default function Home() {
@@ -11,13 +12,36 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showFallback, setShowFallback] = useState(false);
+  const [history, setHistory] = useState<any[]>([]);
+
+  // Fetch History on Mount
+  useEffect(() => {
+    const fetchHistory = async () => {
+        try {
+            const apiUrl = process.env.NEXT_PUBLIC_API_URL ? 
+                process.env.NEXT_PUBLIC_API_URL.replace('/generate', '/history') : 
+                'http://127.0.0.1:5001/gmb-audit-generator/us-central1/history';
+            
+            const res = await fetch(apiUrl);
+            if (res.ok) {
+                const data = await res.json();
+                setHistory(data);
+            }
+        } catch (e) {
+            console.error('Failed to fetch history', e);
+        }
+    };
+    fetchHistory();
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
 
+    // Use the environment variable for the API URL
     const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:5001/gmb-audit-generator/us-central1/generate';
+    console.log('Submitting to:', apiUrl);
 
     try {
       const res = await fetch(apiUrl, {
@@ -30,8 +54,15 @@ export default function Home() {
         }),
       });
 
-      const data = await res.json();
-      console.log('API Response:', data);
+      const responseText = await res.text();
+      console.log('Raw API Response:', responseText);
+
+      let data;
+      try {
+          data = JSON.parse(responseText);
+      } catch (jsonError) {
+          throw new Error('Invalid JSON response from server: ' + responseText.substring(0, 100));
+      }
 
       if (!res.ok) {
         console.error('API Error:', data);
@@ -43,13 +74,17 @@ export default function Home() {
       }
 
       // Success
+      if (!data.reportId) {
+          throw new Error('API returned success but missing reportId');
+      }
+
       console.log('Navigating to:', `/r/${data.reportId}`);
       router.push(`/r/${data.reportId}`);
 
     } catch (err: any) {
       console.error('Catch Error:', err);
       setError(err.message);
-      alert('Error: ' + err.message); // Force visibility
+      // alert('Error: ' + err.message); // Force visibility
     } finally {
       setLoading(false);
     }
@@ -130,6 +165,28 @@ export default function Home() {
             </button>
           </div>
         </form>
+
+        {/* History Section */}
+        {history.length > 0 && (
+            <div className="mt-12 border-t pt-8">
+                <h2 className="text-lg font-semibold text-gray-900 mb-4">Últimas Auditorias</h2>
+                <div className="space-y-3">
+                    {history.map((item) => (
+                        <Link key={item.reportId} href={`/r/${item.reportId}`} className="block group">
+                            <div className="flex items-center justify-between p-3 bg-gray-50 rounded-md border border-gray-200 group-hover:border-blue-300 transition-colors">
+                                <div>
+                                    <div className="font-medium text-gray-900 text-sm">{item.name}</div>
+                                    <div className="text-xs text-gray-500">{new Date(item.createdAt).toLocaleDateString()}</div>
+                                </div>
+                                <div className={`text-sm font-bold ${item.overallScore >= 70 ? 'text-green-600' : item.overallScore >= 40 ? 'text-yellow-600' : 'text-red-600'}`}>
+                                    {item.overallScore}/100
+                                </div>
+                            </div>
+                        </Link>
+                    ))}
+                </div>
+            </div>
+        )}
       </div>
 
       <div className="mt-8 text-xs text-gray-400 text-center max-w-xs">

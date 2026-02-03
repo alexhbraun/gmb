@@ -83,8 +83,6 @@ async function resolvePlaceId(gmbUrl: string, fallbackText?: string): Promise<st
 
   searchQuery = decodeURIComponent(searchQuery);
 
-  // Call Text Search (New)
-  // https://places.googleapis.com/v1/places:searchText
   const findUrl = `https://places.googleapis.com/v1/places:searchText`;
   
   const data = await fetchJson(findUrl, 'POST', {
@@ -101,30 +99,19 @@ async function resolvePlaceId(gmbUrl: string, fallbackText?: string): Promise<st
 
 // 2. Fetch Place Details
 async function fetchPlaceDetails(placeId: string) {
-  // https://places.googleapis.com/v1/places/{placeId}
   const fields = [
-    'id',
-    'name',
-    'displayName',
-    'rating',
-    'userRatingCount',
-    'formattedAddress',
-    'internationalPhoneNumber',
-    'websiteUri',
-    'googleMapsUri',
-    'regularOpeningHours',
-    'businessStatus',
-    'types',
-    'photos',
-    'reviews'
+    'id', 'name', 'displayName', 'rating', 'userRatingCount',
+    'formattedAddress', 'internationalPhoneNumber', 'websiteUri',
+    'googleMapsUri', 'regularOpeningHours', 'businessStatus',
+    'types', 'photos', 'reviews', 'editorialSummary', 'priceLevel',
+    'reservable', 'delivery', 'takeout', 'servesBeer',
+    'servesWine', 'servesDinner', 'servesLunch'
   ].join(',');
 
   const url = `https://places.googleapis.com/v1/places/${placeId}?languageCode=en`;
-  
   const data = await fetchJson(url, 'GET', undefined, fields);
   
   if (!data.name && !data.displayName) { 
-     // Truncate error message to avoid flooding UI
      const errorStr = JSON.stringify(data).substring(0, 200) + '...';
      throw new Error('PLACE_DETAILS_FAILED: ' + errorStr);
   }
@@ -133,6 +120,7 @@ async function fetchPlaceDetails(placeId: string) {
 
 // 3. Normalize Data
 function normalizePlaceData(place: any) {
+  const photoCount = place.photos ? place.photos.length : 0;
   return {
     name: place.displayName ? place.displayName.text : 'Unknown Business',
     rating: place.rating || 0,
@@ -144,7 +132,19 @@ function normalizePlaceData(place: any) {
     businessStatus: place.businessStatus || '',
     categories: place.types || [],
     hours: place.regularOpeningHours ? place.regularOpeningHours.weekdayDescriptions : [],
-    photosCount: place.photos ? place.photos.length : 0,
+    photosCount: photoCount >= 10 ? '10+ (API Limit)' : photoCount,
+    isPhotosCapped: photoCount >= 10,
+    editorialSummary: place.editorialSummary ? place.editorialSummary.text : '',
+    priceLevel: place.priceLevel || '',
+    features: {
+      reservations: place.reservable || false,
+      delivery: place.delivery || false,
+      takeout: place.takeout || false,
+      servesBeer: place.servesBeer || false,
+      servesWine: place.servesWine || false,
+      servesDinner: place.servesDinner || false,
+      servesLunch: place.servesLunch || false,
+    },
     recentReviews: place.reviews ? place.reviews.slice(0, 5).map((r: any) => ({
       rating: r.rating,
       text: r.text ? r.text.text : (r.originalText ? r.originalText.text : ''),
@@ -176,27 +176,12 @@ async function generateAuditContent(placeData: any, language: string) {
   const text = response.text();
   
   try {
-    // Clean up potential markdown code blocks (```json ... ```)
     const cleanText = text.replace(/```json/g, '').replace(/```/g, '').trim();
     const json = JSON.parse(cleanText);
 
-    // Enforce Scoring Limits (Defensive Coding)
-    if (json.subscores) {
-      const keys = ['completeness', 'trust', 'conversion', 'media', 'localSeo'];
-      let calcTotal = 0;
-      
-      keys.forEach(key => {
-        let val = typeof json.subscores[key] === 'number' ? json.subscores[key] : 0;
-        // Clamp 0-20
-        if (val < 0) val = 0;
-        if (val > 20) val = 20;
-        
-        json.subscores[key] = val;
-        calcTotal += val;
-      });
-
-      // Override overall score with calculated sum (max 100)
-      json.overallScore = Math.min(100, Math.max(0, calcTotal));
+    // Validate Schema Basics (New ReportDoc Schema)
+    if (!json.scores || !json.executiveSummary) {
+        throw new Error("Missing required fields in Gemini response");
     }
 
     return json;
@@ -210,55 +195,85 @@ async function generateAuditContent(placeData: any, language: string) {
 export async function generateReport(data: GenerateRequest) {
   const { gmbUrl, fallbackText, language = 'pt-BR' } = data;
 
-  // 1. Check for existing recent report (Cache)
-  // Need to resolve Place ID first to check cache, or check by URL (unreliable).
-  // Let's resolve Place ID first.
-  
+  // 1. Resolve ID
   const placeId = await resolvePlaceId(gmbUrl, fallbackText);
   
-  // Check Cache
-  const recentThreshold = new Date();
-  recentThreshold.setDate(recentThreshold.getDate() - 7);
-  
-  const existingQuery = await db.collection('reports')
-    .where('placeId', '==', placeId)
-    .where('createdAt', '>=', recentThreshold)
-    .orderBy('createdAt', 'desc')
-    .limit(1)
-    .get();
-
-  if (!existingQuery.empty) {
-    // const doc = existingQuery.docs[0];
-    // const data = doc.data(); 
-    // FORCE REFRESH: Ignore cache to test new prompt
-    // return { 
-    //   reportId: doc.id, 
-    //   ...data, 
-    //   createdAt: data.createdAt ? data.createdAt.toDate().toISOString() : new Date().toISOString(),
-    //   cached: true 
-    // };
-  }
-
-  // 2. Fetch and Generate
+  // 2. Fetch Details
   const placeDetails = await fetchPlaceDetails(placeId);
   const normalizedPlace = normalizePlaceData(placeDetails);
   
+  // 3. Generate Audit (New Schema)
   const auditResult = await generateAuditContent(normalizedPlace, language);
   
-  // 3. Save to Firestore
+  // 4. Backward Compatibility Mapping for Frontend
+  // Frontend expects: overallScore (number), subscores (object with numbers), reportMarkdown (string)
+  // New schema has: scores (object with strings like "15/20"), executiveSummary, etc.
+  
+  // Helper to parse "15/20" -> 15
+  const parseScore = (val: string | number) => {
+    if (typeof val === 'number') return val;
+    if (typeof val === 'string') return parseInt(val.split('/')[0]) || 0;
+    return 0;
+  };
+
+  const scores = auditResult.scores || {};
+  const compatSubscores = {
+    completeness: parseScore(scores.completude),
+    trust: parseScore(scores.confianca),
+    conversion: parseScore(scores.conversao),
+    media: parseScore(scores.midia),
+    localSeo: parseScore(scores.seoLocal)
+  };
+  
+  // Create a minimal fake markdown for FE if needed, or rely on FE updates.
+  // Ideally, FE should update to read `executiveSummary` etc, but for now let's put something basic if missing
+  // Or, simply store the new data and let PDF handle the rendering.
+  // The user only asked for PDF architecture, so let's focus on storing the right data for PDF.
+  
+  // 4a. BACKWARD COMPATIBILITY: Generate Markdown for Frontend
+  // The frontend expects a single 'reportMarkdown' string with specific headers to render correctly.
+  const md = [
+    `## Resumo Executivo\n\n${auditResult.executiveSummary}`,
+    
+    `## Como o Google Avalia Perfis Locais\n\n${(auditResult.howGoogleWorks || []).map((i: string) => `- ${i}`).join('\n')}`,
+    
+    `## Oportunidades Perdidas\n\n${(auditResult.missedOpportunities || []).map((i: string) => `- ${i}`).join('\n')}`,
+    
+    `## Diagnóstico Essencial`,
+    `### REPUTAÇÃO\n${(auditResult.diagnosis?.reputacao || []).map((i: string) => `- ${i}`).join('\n')}`,
+    `### ESTRUTURA\n${(auditResult.diagnosis?.estrutura || []).map((i: string) => `- ${i}`).join('\n')}`,
+    `### VISUAL\n${(auditResult.diagnosis?.visual || []).map((i: string) => `- ${i}`).join('\n')}`,
+    
+    `## Plano Mínimo de Ação\n\n${(auditResult.actionPlan || []).map((item: any) => {
+      return `- **${item.title}** [PRIORIDADE:IMPACTO_${(item.priority === 'alta' ? 'ALTO' : item.priority.toUpperCase())}|ESFORCO_${item.priority === 'alta' ? 'BAIXO' : 'MEDIO'}]`;
+    }).join('\n')}`,
+    
+    `## Padrão Observado em Perfis de Elite\n\n${(auditResult.winnerPatterns || []).map((i: string) => `- ${i}`).join('\n')}`,
+    
+    `## Próximo Passo\n\n${auditResult.nextStep}`
+  ].join('\n\n');
+
   const reportPayload = {
     createdAt: FieldValue.serverTimestamp(),
     gmbUrl,
     language,
     placeId,
     normalizedPlace,
+    businessName: normalizedPlace.name, // Required for PDF
     ...auditResult,
+    
+    // Compat fields
+    overallScore: scores.overall || 0,
+    subscores: compatSubscores,
+    reportMarkdown: md, // <--- Restore this field for Frontend
+    
+    // PDF State
+    pdfStatus: 'not_generated',
     status: 'completed'
   };
   
   const docRef = await db.collection('reports').add(reportPayload);
   
-  // Return ISO string for the immediate response (serverTimestamp is an object)
   return { reportId: docRef.id, ...reportPayload, createdAt: new Date().toISOString() };
 }
 
